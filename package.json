@@ -1,0 +1,7 @@
+{
+  "name":"lifenet-lab",
+  "private":true,
+  "type":"module",
+  "scripts":{"test":"node --test tests/core.test.mjs","workflows":"node build.mjs","demo":"node build-demo.mjs","experiment":"node experiments/run.mjs"},
+  "devDependencies":{"esbuild":"0.28.2"}
+}

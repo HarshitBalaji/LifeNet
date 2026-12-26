@@ -1,0 +1,29 @@
+# Linux. Use bash start.sh docker to provision a local database password.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: lifenet
+      POSTGRES_PASSWORD: ${LIFENET_PASSWORD:?Run bash start.sh docker}
+      POSTGRES_DB: lifenet
+    volumes:
+      - life_pg:/var/lib/postgresql/data
+    ports:
+      - 127.0.0.1:55432:5432
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U lifenet -d lifenet"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  dashboard:
+    build: .
+    network_mode: host
+    environment:
+      DATABASE_URL: postgresql://lifenet:${LIFENET_PASSWORD}@127.0.0.1:55432/lifenet
+      ENGINE: n8n
+      N8N_WEBHOOK: ${N8N_WEBHOOK:-http://127.0.0.1:5678/webhook/lifenet/advance}
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  life_pg:

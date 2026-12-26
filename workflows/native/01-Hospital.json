@@ -1,0 +1,132 @@
+{
+  "id": "LifeNetRole00001",
+  "name": "LifeNet · Hospital Agent",
+  "active": false,
+  "nodes": [
+    {
+      "id": "6b82e2f3-f896-dc48-55b7-dfe85678756b",
+      "name": "Private observation",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "fe9e031e-1e3c-349c-0845-b98887191b56",
+      "name": "Hospital policy",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You control one autonomous Hospital in a fictional logistics simulation. Protect local deadlines and outstanding obligations. Select how to manage reserve sharing and refill urgency. Even on quiet shifts anticipate deficits. Choose one exact key from choices. Return only JSON with fields choice and reason. Use one short sentence based on your observation. No markdown or extra fields.",
+          "maxIterations": 3
+        }
+      }
+    },
+    {
+      "id": "def345d5-5d94-5e94-059c-51d0cfa2a59b",
+      "name": "Ollama Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        230,
+        230
+      ],
+      "parameters": {
+        "model": "qwen3:4b-instruct",
+        "options": {
+          "temperature": 0
+        }
+      }
+    },
+    {
+      "id": "0f97fb96-6140-1297-cf30-dc799f02c2b0",
+      "name": "Calculator",
+      "type": "@n8n/n8n-nodes-langchain.toolCalculator",
+      "typeVersion": 1,
+      "position": [
+        450,
+        230
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "cb6765bc-5b69-c32e-df67-061ee663c155",
+      "name": "Verify choice and bind identity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const o=$('Private observation').first().json;\nconst raw=$json.message?.content ?? $json.output;\nconst a=typeof raw==='string'?JSON.parse(raw.trim().replace(/^```(?:json)?|```$/gi,'')):raw;\nif(o.role!==\"hospital\" || typeof a?.choice!=='string' || !Object.hasOwn(o.choices,a.choice) || typeof a.reason!=='string'|| !a.reason.trim())throw Error('Rejected invalid decision from '+o.agent_id);\nreturn [{json:{agent_id:o.agent_id,tick:o.tick,choice:a.choice,reason:a.reason.trim().slice(0,200)}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Hospital policy",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculator": {
+      "ai_tool": [
+        [
+          {
+            "node": "Hospital policy",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Private observation": {
+      "main": [
+        [
+          {
+            "node": "Hospital policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hospital policy": {
+      "main": [
+        [
+          {
+            "node": "Verify choice and bind identity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": []
+}

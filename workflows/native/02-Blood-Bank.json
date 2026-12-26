@@ -1,0 +1,132 @@
+{
+  "id": "LifeNetRole00002",
+  "name": "LifeNet · Blood Bank Agent",
+  "active": false,
+  "nodes": [
+    {
+      "id": "4a9b3dc4-01bc-6122-9840-25e7b15bdbb3",
+      "name": "Private observation",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "9328c39a-08cd-5bd1-472c-3abb68b10dae",
+      "name": "Blood Bank policy",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You control one autonomous Blood Bank in a fictional logistics simulation. Maximize feasible on-time patient completions. Set aside stock for forecast pressure while proactively releasing surplus for replenishment. Choose one exact key from choices. Return only JSON with fields choice and reason. Use one short sentence based on your observation. No markdown or extra fields.",
+          "maxIterations": 3
+        }
+      }
+    },
+    {
+      "id": "471d2082-f2c0-7c39-44be-fc0dce86d4e1",
+      "name": "Ollama Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        230,
+        230
+      ],
+      "parameters": {
+        "model": "qwen3:4b-instruct",
+        "options": {
+          "temperature": 0
+        }
+      }
+    },
+    {
+      "id": "af9d436c-144c-c958-2e57-0902fb97a85f",
+      "name": "Calculator",
+      "type": "@n8n/n8n-nodes-langchain.toolCalculator",
+      "typeVersion": 1,
+      "position": [
+        450,
+        230
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "0e7248ec-9a7b-2342-9ebe-69f5471497cc",
+      "name": "Verify choice and bind identity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const o=$('Private observation').first().json;\nconst raw=$json.message?.content ?? $json.output;\nconst a=typeof raw==='string'?JSON.parse(raw.trim().replace(/^```(?:json)?|```$/gi,'')):raw;\nif(o.role!==\"bank\" || typeof a?.choice!=='string' || !Object.hasOwn(o.choices,a.choice) || typeof a.reason!=='string'|| !a.reason.trim())throw Error('Rejected invalid decision from '+o.agent_id);\nreturn [{json:{agent_id:o.agent_id,tick:o.tick,choice:a.choice,reason:a.reason.trim().slice(0,200)}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Blood Bank policy",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculator": {
+      "ai_tool": [
+        [
+          {
+            "node": "Blood Bank policy",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Private observation": {
+      "main": [
+        [
+          {
+            "node": "Blood Bank policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Blood Bank policy": {
+      "main": [
+        [
+          {
+            "node": "Verify choice and bind identity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": []
+}

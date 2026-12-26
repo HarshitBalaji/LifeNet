@@ -1,0 +1,268 @@
+{
+  "id": "LifeNetNative001",
+  "name": "LifeNet · Dispatcher · linked AI Agents",
+  "active": false,
+  "nodes": [
+    {
+      "id": "0d39d688-a695-4a9f-acec-2408a3190071",
+      "name": "Advance network",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lifenet/advance",
+        "responseMode": "lastNode",
+        "responseData": "firstEntryJson",
+        "options": {}
+      },
+      "webhookId": "f6aa7879-4c0c-37cd-214e-98fa56d82498"
+    },
+    {
+      "id": "2dbbec32-94c7-3214-0e3a-98419f7495db",
+      "name": "Build private observation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        235,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Fixed coordinates are percentages of the graph. Only edge weights affect the clock.\nconst sites = [\n  ['H1','Hospital A',12.5,23],['H2','Hospital B',50,14],['H3','Hospital C',87.5,23],\n  ['H4','Hospital D',18,75],['H5','Hospital E',82,75],\n  ['B1','Blood Bank 1',33,46],['B2','Blood Bank 2',67,46]\n].map(([id,name,x,y])=>({id,name,x,y,kind:id[0]==='H'?'Hospital':'Blood bank'}))\nconst hospitals=sites.slice(0,5), banks=sites.slice(5)\nconst edges=[\n  ['H1','H2',11],['H2','H3',10],['H1','H4',9],['H3','H5',9],['H4','H5',15],\n  ['B1','H1',6],['B1','H2',7],['B1','H4',5],['B1','B2',9],\n  ['B2','H2',6],['B2','H3',5],['B2','H5',7]\n].map(([a,b,km])=>({a,b,km,id:[a,b].sort().join('-')}))\nconst byID=Object.fromEntries(sites.map(s=>[s.id,s]))\nfunction name(id){return byID[id]?.name||id?.replace('BOT-','Bot ')||'Network'}\nconst groups=['O+','O−','A+','A−','B+','B−','AB+','AB−']\n\nconst API_BASE = '/api'\nconst POLL_MS = 550\nconst defaults = {\n  scenario:'Quiet',mode:'V2', demand:2.5,supply:75,fleet:8,seed:31,\n  minDeadline:20,maxDeadline:90,threshold:100,rest:15,kmh:30,perKm:2,\n  local:1,bank:4,adaptive:true,restock:true,life:42,review:180,\n  horizon:10080, surgeStart:1440,surgeLength:360, substitution:false\n}\n\n// Portable simulation kernel. Also embedded verbatim by build.mjs into the dispatcher.\n\n\nconst ids=sites.map(p=>p.id), weights=[.36,.06,.29,.05,.14,.02,.07,.01]\nconst donors=[[0,1],[1],[2,3,0,1],[3,1],[4,5,0,1],[5,1],[6,7,2,3,4,5,0,1],[7,3,5,1]]\nconst vec=(v=0)=>groups.map(()=>v), sum=a=>a.reduce((x,y)=>x+y,0)\nconst zeros=()=>Object.fromEntries(ids.map(n=>[n,0]))\nconst cmp=(a,b)=>a<b?-1:a>b?1:0\nconst check=(condition,msg)=>{if(!condition)throw Error('LifeNet · '+msg)}\nconst isHospital=f=>f.id.startsWith('H')\nconst active=r=>!r.closed\nconst order=(a,b)=>Number(a.refill)-Number(b.refill)||a.deadline-b.deadline||cmp(a.id,b.id)\nconst mean=a=>a.length?sum(a)/a.length:null\nfunction random(...parts){\n  let x=2166136261\n  for(const c of parts.join('/'))x=Math.imul(x^c.charCodeAt(0),16777619)\n  x=Math.imul(x^(x>>>16),0x7feb352d); x=Math.imul(x^(x>>>15),0x846ca68b)\n  return ((x^(x>>>16))>>>0)/4294967296\n}\nconst graph={}\nfor(const src of ids){\n  const best=graph[src]={[src]:{km:0,path:[]}}, left=new Set(ids)\n  while(left.size){\n    const u=[...left].sort((a,b)=>(best[a]?.km??Infinity)-(best[b]?.km??Infinity)||cmp(a,b))[0]\n    left.delete(u)\n    for(const e of edges){\n      const v=e.a===u?e.b:e.b===u?e.a:null\n      if(!left.has(v))continue\n      const km=best[u].km+e.km,path=[...best[u].path,{from:u,to:v,edge:e.id,km:e.km}]\n      if(!best[v]||km<best[v].km||km===best[v].km&&path.map(x=>x.to).join()<best[v].path.map(x=>x.to).join())best[v]={km,path}\n    }\n  }\n}\nconst travel=(s,a,b)=>sum(graph[a][b].path.map(e=>Math.ceil(e.km*60/s.config.kmh)))\nconst facility=(s,id)=>s.facilities.find(f=>f.id===id)\nconst agent=(s,id)=>facility(s,id)||s.bots.find(b=>b.id===id)\nconst held=a=>sum(a.map(h=>h.n))\nconst stock=(f,g,after=0)=>sum(f.batches.filter(b=>b.g===g&&b.exp>after).map(b=>b.qty-b.held))\nconst options={\n  hospital:{BALANCED:'Order largest deficit every 15 min. Allow bounded emergency aid.',PROTECT:'Prefer urgent local cover. Review every 10 min. Decline safety-stock counters.',SHARE:'Permit bounded aid. Restock scarce groups first every 20 min.'},\n  bank:{BALANCED:'Keep 25% of forecast for patients when filling restock orders.',BUFFER:'Keep 50% of forecast for patients when filling restock orders.',RELEASE:'Release all spare stock to restock after patient offers.'},\n  bot:{BALANCED:'Score pickups at normal distance cost. Use standard restock reward.',ECONOMY:'Prefer short moves and decline marginal restocks.',COVER:'Seek more pickups and volunteer for longer restocks.'}\n}\nfunction review(s){\n  if(s.config.mode!=='V2'||s.done||s.tick>=s.config.horizon)return null\n  const id=s.roster[s.tick%s.config.review]\n  if(!id)return null\n  const a=agent(s,id), t=s.tick\n  const obs={agent_id:id,role:a.role,tick:t,prior_plan:a.plan,choices:options[a.role]}\n  if(a.role==='bot'){\n    Object.assign(obs,{node:a.node,state:a.state,cycle:a.cycle,threshold:s.config.threshold,pickup_estimate:a.q,reward:a.reward,\n      empty_km:a.empty,completed:a.completed,personal_success:a.success,neighbors:ids.map(n=>[n,graph[a.node][n].km,nearby(s,a,n)])})\n  }else{\n    Object.assign(obs,{groups,free:vec().map((_,g)=>stock(a,g)),forecast:a.est,observed_today:a.today,shipped:a.sent,\n      open:s.requests.filter(r=>active(r)&&(r.dest===id||r.offers.some(o=>o.supplier===id))).map(r=>({request_id:r.id,group:groups[r.g],need:r.need,remaining_time:r.deadline-t,restock:r.refill}))})\n    if(a.role==='hospital')Object.assign(obs,{target:a.target,missed:a.missed,quiet_minutes:t-a.lastPatient,previous_decision:a.lastDecision,public_supply:s.bulletins})\n  }\n  return obs\n}\nfunction available(b){return b.state==='Idle'&&!b.leg&&!b.job}\nfunction nearby(s,b,n){\n  return s.bots.filter(x=>x.id!==b.id&&((available(x)&&x.node===n)||x.target===n)).length\n}\n\nconst {world,command}=$input.first().json.body;\nif(command.action!=='advance'||!Number.isInteger(command.count)||command.count<1||command.count>60)throw Error('Invalid advance');\nreturn [{json:review(world) || {role:'execute'}}];"
+      }
+    },
+    {
+      "id": "5b75bfa2-5e82-518d-6282-396b4325a7be",
+      "name": "Route by role",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        475,
+        280
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 4,
+        "output": "={{ ['hospital','bank','bot','execute'].indexOf($json.role) }}"
+      }
+    },
+    {
+      "id": "89600144-2e45-8a57-e19f-f1360a1f5450",
+      "name": "Hospital Agent",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        780,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "LifeNetRole00001"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "45b280b5-485a-4a4d-c0ee-c6326ac2b09b",
+      "name": "Blood Bank Agent",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        780,
+        200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "LifeNetRole00002"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "a4818214-ebbe-127e-7621-a596159767b7",
+      "name": "Delivery Bot Agent",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        780,
+        400
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "LifeNetRole00003"
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "c951958f-8cb1-f0cd-171d-2b012365d11a",
+      "name": "Retain standing policies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        600
+      ],
+      "parameters": {
+        "jsCode": "return [{json:{role:'execute'}}]"
+      }
+    },
+    {
+      "id": "e87c4c5d-c795-56ff-3ca5-00ede064e57e",
+      "name": "Validate and advance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Fixed coordinates are percentages of the graph. Only edge weights affect the clock.\nconst sites = [\n  ['H1','Hospital A',12.5,23],['H2','Hospital B',50,14],['H3','Hospital C',87.5,23],\n  ['H4','Hospital D',18,75],['H5','Hospital E',82,75],\n  ['B1','Blood Bank 1',33,46],['B2','Blood Bank 2',67,46]\n].map(([id,name,x,y])=>({id,name,x,y,kind:id[0]==='H'?'Hospital':'Blood bank'}))\nconst hospitals=sites.slice(0,5), banks=sites.slice(5)\nconst edges=[\n  ['H1','H2',11],['H2','H3',10],['H1','H4',9],['H3','H5',9],['H4','H5',15],\n  ['B1','H1',6],['B1','H2',7],['B1','H4',5],['B1','B2',9],\n  ['B2','H2',6],['B2','H3',5],['B2','H5',7]\n].map(([a,b,km])=>({a,b,km,id:[a,b].sort().join('-')}))\nconst byID=Object.fromEntries(sites.map(s=>[s.id,s]))\nfunction name(id){return byID[id]?.name||id?.replace('BOT-','Bot ')||'Network'}\nconst groups=['O+','O−','A+','A−','B+','B−','AB+','AB−']\n\nconst API_BASE = '/api'\nconst POLL_MS = 550\nconst defaults = {\n  scenario:'Quiet',mode:'V2', demand:2.5,supply:75,fleet:8,seed:31,\n  minDeadline:20,maxDeadline:90,threshold:100,rest:15,kmh:30,perKm:2,\n  local:1,bank:4,adaptive:true,restock:true,life:42,review:180,\n  horizon:10080, surgeStart:1440,surgeLength:360, substitution:false\n}\n\n// Portable simulation kernel. Also embedded verbatim by build.mjs into the dispatcher.\n\n\nconst ids=sites.map(p=>p.id), weights=[.36,.06,.29,.05,.14,.02,.07,.01]\nconst donors=[[0,1],[1],[2,3,0,1],[3,1],[4,5,0,1],[5,1],[6,7,2,3,4,5,0,1],[7,3,5,1]]\nconst vec=(v=0)=>groups.map(()=>v), sum=a=>a.reduce((x,y)=>x+y,0)\nconst zeros=()=>Object.fromEntries(ids.map(n=>[n,0]))\nconst cmp=(a,b)=>a<b?-1:a>b?1:0\nconst check=(condition,msg)=>{if(!condition)throw Error('LifeNet · '+msg)}\nconst isHospital=f=>f.id.startsWith('H')\nconst active=r=>!r.closed\nconst order=(a,b)=>Number(a.refill)-Number(b.refill)||a.deadline-b.deadline||cmp(a.id,b.id)\nconst mean=a=>a.length?sum(a)/a.length:null\nfunction random(...parts){\n  let x=2166136261\n  for(const c of parts.join('/'))x=Math.imul(x^c.charCodeAt(0),16777619)\n  x=Math.imul(x^(x>>>16),0x7feb352d); x=Math.imul(x^(x>>>15),0x846ca68b)\n  return ((x^(x>>>16))>>>0)/4294967296\n}\nconst graph={}\nfor(const src of ids){\n  const best=graph[src]={[src]:{km:0,path:[]}}, left=new Set(ids)\n  while(left.size){\n    const u=[...left].sort((a,b)=>(best[a]?.km??Infinity)-(best[b]?.km??Infinity)||cmp(a,b))[0]\n    left.delete(u)\n    for(const e of edges){\n      const v=e.a===u?e.b:e.b===u?e.a:null\n      if(!left.has(v))continue\n      const km=best[u].km+e.km,path=[...best[u].path,{from:u,to:v,edge:e.id,km:e.km}]\n      if(!best[v]||km<best[v].km||km===best[v].km&&path.map(x=>x.to).join()<best[v].path.map(x=>x.to).join())best[v]={km,path}\n    }\n  }\n}\nconst travel=(s,a,b)=>sum(graph[a][b].path.map(e=>Math.ceil(e.km*60/s.config.kmh)))\nconst facility=(s,id)=>s.facilities.find(f=>f.id===id)\nconst agent=(s,id)=>facility(s,id)||s.bots.find(b=>b.id===id)\nconst held=a=>sum(a.map(h=>h.n))\nconst stock=(f,g,after=0)=>sum(f.batches.filter(b=>b.g===g&&b.exp>after).map(b=>b.qty-b.held))\nfunction log(s,type,id,detail,r,related=[],extra={}){\n  const e={seq:++s.seq,run_id:s.run_id,tick:s.tick,type,agent:id,detail,request:r?.id||null,related,...extra}\n  s.outbox.push(e)\n  if(type!=='Message'){s.events.push(e);if(s.events.length>100)s.events.shift()}\n  if(r){r.trace.push([s.tick,id,type,detail]);if(r.trace.length>32)r.trace.shift()}\n  return e\n}\nfunction msg(s,r,sender,receiver,performative,payload={},expiration=s.tick+1,reply_to=null){\n  const message_id='M'+(++s.stats.messages)\n  const env={schema_version:'1.0',message_id,conversation_id:r.id+':'+r.round,sender,receiver,performative,reply_to,\n    expires_tick:expiration,payload:{request_id:r.id,group:groups[r.g].replace('−','-'),quantity:r.need,deadline_tick:r.deadline,...payload}}\n  log(s,'Message',sender,performative+' → '+receiver+(payload.reason?' · '+payload.reason:'')+(payload.eta_tick?' · ETA '+payload.eta_tick:''),r,[receiver],env)\n  return message_id\n}\nfunction add(s,f,g,qty,exp=s.tick+s.config.life*1440,origin=null){\n  if(qty>0)f.batches.push({id:'U'+(++s.batchSeq),g,qty,held:0,exp,release:s.tick,origin})\n}\nconst batch=(f,h)=>f.batches.find(b=>b.id===h.id)\nfunction reserve(s,f,g,n,after,partial=false,floor=vec()){\n  const a=[]\n  for(const k of s.config.substitution?donors[g]:[g]){\n    let cap=stock(f,k,after)-floor[k]\n    for(const b of f.batches.filter(b=>b.g===k&&b.exp>after&&b.qty>b.held).sort((a,b)=>a.exp-b.exp||cmp(a.id,b.id))){\n      const take=Math.min(n,cap,b.qty-b.held)\n      if(take<=0)break\n      a.push({id:b.id,g:k,n:take,exp:b.exp});b.held+=take;n-=take;cap-=take\n    }\n    if(!n)break\n  }\n  if(n&&!partial){release(f,a);return []}\n  return a\n}\nfunction release(f,a,take=false){\n  for(const h of a){\n    const b=batch(f,h)\n    check(b&&b.held>=h.n,'invalid hold '+h.id)\n    b.held-=h.n\n    if(take)b.qty-=h.n\n  }\n}\nfunction initMemory(id,role){\n  return {id,role,plan:'BALANCED',lastReview:null,reason:'Initial policy',reviews:0,lastLearning:null}\n}\nfunction create(cfg={},run_id='test'){\n  const c={...defaults,...cfg}\n  for(const [k,min,max] of [['demand',0,40],['supply',0,500],['fleet',1,16],['seed',1,999999],['minDeadline',1,240],['maxDeadline',1,240],['kmh',5,90],['perKm',1,20],['threshold',1,1000],['rest',1,180],['local',0,10],['bank',0,20],['review',30,1440],['life',1,42],['horizon',1,43200],['surgeStart',0,43200],['surgeLength',1,43200]])\n    check((k==='demand'?Number.isFinite(c[k]):Number.isInteger(c[k]))&&c[k]>=min&&c[k]<=max,'invalid '+k)\n  check(c.minDeadline<=c.maxDeadline&&['Quiet','Happy','Normal','Local disaster','Network disaster'].includes(c.scenario)&&['V0','V1','V2'].includes(c.mode),'invalid scenario or deadlines')\n  for(const k of ['adaptive','restock','substitution'])check(typeof c[k]==='boolean','invalid '+k)\n  const s={run_id,version:0,tick:0,config:c,seq:0,batchSeq:0,requestSeq:0,playing:false,speed:1,done:false,\n    facilities:[],bots:[],requests:[],history:[],events:[],outbox:[],observed:{},bulletins:{},stats:{generated:0,fulfilled:0,deaths:0,lost:0,\n    deliveries:0,refills:0,moves:0,stockouts:0,messages:0,latency:[],deliveryTimes:[],sourced:vec(),waste:vec(),consumed:vec()}}\n  for(const {id} of sites){\n    const hosp=id[0]==='H',daily=weights.map(w=>w*(hosp?c.demand*12:c.supply))\n    const f={...initMemory(id,hosp?'hospital':'bank'),batches:[],est:daily,today:vec(),target:daily.map(Math.ceil),sent:0,fulfilled:0,missed:0,heat:0,lastPatient:0,interests:0,lastDecision:null}\n    s.facilities.push(f)\n    for(let g=0;g<8;g++){\n      let n=Math.ceil(daily[g]*(hosp?c.local:c.bank))\n      if(['Quiet','Happy'].includes(c.scenario)&&((id==='H1'&&g===2)||(id==='H5'&&g===0)))n=Math.max(0,n-3)\n      add(s,f,g,n);s.stats.sourced[g]+=n\n    }\n  }\n  for(let i=0;i<c.fleet;i++){\n    const id='BOT-'+String(i+1).padStart(2,'0'),node=['H1','H3','B1','B2','H4','H5','H2','H2'][i%8]\n    const q=zeros()\n    // Synthetic prior from the previous shift. Evidence from this run replaces it.\n    q.B1=9;q.B2=9\n    s.bots.push({...initMemory(id,'bot'),node,q,seen:zeros(),success:zeros(),cycle:0,km:0,cost:0,empty:0,completed:0,reward:0,\n      rests:0,state:'Idle',idleSince:0,version:0,leg:null,job:null,target:null,until:0,idle:0,busy:0,resting:0})\n  }\n  s.roster=['H1','B1',s.bots[0].id,'H5','B2','H2','H3','H4',...s.bots.slice(1).map(b=>b.id)]\n  log(s,'System',null,c.scenario+' · '+c.mode+' · seed '+c.seed)\n  return s\n}\n// Each agent chooses its own standing intention on a staggered schedule.\n// There is no shared chat history or unrestricted world view.\nconst options={\n  hospital:{BALANCED:'Order largest deficit every 15 min. Allow bounded emergency aid.',PROTECT:'Prefer urgent local cover. Review every 10 min. Decline safety-stock counters.',SHARE:'Permit bounded aid. Restock scarce groups first every 20 min.'},\n  bank:{BALANCED:'Keep 25% of forecast for patients when filling restock orders.',BUFFER:'Keep 50% of forecast for patients when filling restock orders.',RELEASE:'Release all spare stock to restock after patient offers.'},\n  bot:{BALANCED:'Score pickups at normal distance cost. Use standard restock reward.',ECONOMY:'Prefer short moves and decline marginal restocks.',COVER:'Seek more pickups and volunteer for longer restocks.'}\n}\nfunction review(s){\n  if(s.config.mode!=='V2'||s.done||s.tick>=s.config.horizon)return null\n  const id=s.roster[s.tick%s.config.review]\n  if(!id)return null\n  const a=agent(s,id), t=s.tick\n  const obs={agent_id:id,role:a.role,tick:t,prior_plan:a.plan,choices:options[a.role]}\n  if(a.role==='bot'){\n    Object.assign(obs,{node:a.node,state:a.state,cycle:a.cycle,threshold:s.config.threshold,pickup_estimate:a.q,reward:a.reward,\n      empty_km:a.empty,completed:a.completed,personal_success:a.success,neighbors:ids.map(n=>[n,graph[a.node][n].km,nearby(s,a,n)])})\n  }else{\n    Object.assign(obs,{groups,free:vec().map((_,g)=>stock(a,g)),forecast:a.est,observed_today:a.today,shipped:a.sent,\n      open:s.requests.filter(r=>active(r)&&(r.dest===id||r.offers.some(o=>o.supplier===id))).map(r=>({request_id:r.id,group:groups[r.g],need:r.need,remaining_time:r.deadline-t,restock:r.refill}))})\n    if(a.role==='hospital')Object.assign(obs,{target:a.target,missed:a.missed,quiet_minutes:t-a.lastPatient,previous_decision:a.lastDecision,public_supply:s.bulletins})\n  }\n  return obs\n}\nfunction heuristic(o){\n  let choice='BALANCED'\n  if(o.role==='hospital')choice=o.missed||o.open.some(r=>!r.restock)?'PROTECT':o.free.some((n,g)=>n>o.target[g])?'SHARE':'BALANCED'\n  if(o.role==='bank')choice=sum(o.free)<sum(o.forecast)?'BUFFER':'RELEASE'\n  if(o.role==='bot')choice=o.cycle>=.7*o.threshold?'ECONOMY':o.completed===0?'COVER':'BALANCED'\n  return {agent_id:o.agent_id,tick:o.tick,choice,reason:'Local rule · '+o.choices[choice]}\n}\nfunction decide(s,obs,p){\n  check(p?.agent_id===obs.agent_id&&p.tick===obs.tick&&Object.hasOwn(obs.choices,p.choice)&&typeof p.reason==='string'&&p.reason.trim(),'invalid or stale policy')\n  const a=agent(s,obs.agent_id)\n  a.plan=p.choice;a.lastReview=s.tick;a.reason=p.reason.slice(0,200);a.reviews++\n  log(s,'Policy',a.id,a.plan+' · '+a.reason,null,[],{observation:obs,decision:p})\n}\nfunction request(s,dest,g,units,deadline,refill=false){\n  const f=facility(s,dest)\n  check(f&&isHospital(f)&&Number.isInteger(g)&&g>=0&&g<8&&Number.isInteger(units)&&units>0&&deadline>s.tick,'invalid request')\n  const r={id:'R'+String(++s.requestSeq).padStart(6,'0'),dest,g,units,need:units,deadline,opened:s.tick,refill,state:'Waiting',local:[],offers:[],bids:[],round:0,phase:'open',next:s.tick,trace:[]}\n  s.requests.push(r)\n  if(!refill){s.stats.generated++;f.today[g]+=units;f.lastPatient=s.tick}\n  log(s,refill?'Restock':'Request',dest,r.id+' · '+units+' × '+groups[g]+' by minute '+deadline,r)\n  return r\n}\nfunction finish(s,r,ok){\n  check(!r.closed,'duplicate outcome')\n  const f=facility(s,r.dest),m=s.stats\n  release(f,r.local,ok)\n  if(ok)for(const h of r.local)m.consumed[h.g]+=h.n\n  r.local=[];r.closed=s.tick;r.state=ok?'Fulfilled':r.refill?'Expired':'Missed'\n  if(r.refill){if(ok)m.refills++}\n  else if(ok){\n    f.fulfilled++;m.fulfilled++;m.latency.push(s.tick-r.opened)\n    if(r.bot){m.deliveries++;m.deliveryTimes.push(s.tick-r.opened)}\n  }else{f.missed++;m.deaths++;m.lost+=r.need}\n  log(s,ok?(r.bot?'Delivery':'Local'):r.refill?'Expired':'Missed',r.dest,r.id+' · '+r.units+' × '+groups[r.g]+' · '+r.state,r,r.bot?[r.bot]:[])\n}\nfunction clearOffers(s,r,chosen=null){\n  for(const o of r.offers)if(o!==chosen){\n    release(facility(s,o.supplier),o.holds)\n    if(s.config.mode!=='V0')msg(s,r,r.dest,o.supplier,'REJECT',{proposal_id:o.id,reason:chosen?'OTHER_AWARD':'NO_PAIR'})\n  }\n  r.offers=[];r.bids=[];r.phase='open';r.next=s.tick+1\n}\nfunction local(s,r){\n  if(r.refill||r.bot||r.closed)return\n  const f=facility(s,r.dest)\n  // Local holds need survive only until a valid arrival. Reopen if a hold expires.\n  const a=reserve(s,f,r.g,r.need,s.tick,true)\n  if(a.length||!r.decision){\n    const n=held(r.local)+held(a)\n    const action=n===r.units?'CONSUME_LOCAL':n?'PARTIAL_LOCAL_AND_REQUEST':'REQUEST_EXTERNAL'\n    const d={agent_id:f.id,request_id:r.id,tick:s.tick,group:groups[r.g],action,local_units:n,external_units:r.units-n,remaining_time:r.deadline-s.tick,\n      reason:n===r.units?'Available locally':n?'Local units held while sourcing the shortage':'Seek a supplier for all units'}\n    f.lastDecision=r.decision=d\n    log(s,'Decision',f.id,r.id+' · '+action+' · '+n+' local / '+(r.units-n)+' external',r,[],{decision:d})\n  }\n  if(a.length){\n    clearOffers(s,r);r.next=s.tick;r.local.push(...a);r.need-=held(a)\n    if(!r.need)return finish(s,r,true)\n    log(s,'Local',f.id,r.id+' · held '+held(r.local)+' locally · seeking '+r.need,r)\n  }\n  if(!r.stockout){r.stockout=true;s.stats.stockouts++}\n}\nfunction dawn(s){\n  const c=s.config,t=s.tick\n  for(const f of s.facilities){\n    for(const b of f.batches)if(b.exp<=t&&b.qty){\n      for(const r of s.requests.filter(active)){\n        if(r.offers.some(o=>o.holds.some(h=>h.id===b.id)))clearOffers(s,r)\n        if(r.local.some(h=>h.id===b.id)){\n          check(!r.bot,'expired committed local hold')\n          release(f,r.local);r.local=[];r.need=r.units;r.decision=null;clearOffers(s,r)\n        }\n      }\n      check(!b.held,'expired confirmed shipment')\n      s.stats.waste[b.g]+=b.qty;log(s,'Expired',f.id,b.qty+' × '+groups[b.g]+' expired');b.qty=0\n    }\n    f.batches=f.batches.filter(b=>b.qty>0)\n    if(t%1440)continue\n    if(c.mode==='V2'){\n      f.est=f.est.map((v,g)=>+(.7*v+.3*f.today[g]).toFixed(5))\n      f.target=f.est.map(Math.ceil);f.lastLearning=t\n      log(s,'Learning',f.id,(isHospital(f)?'Daily target ':'Demand forecast ')+f.target.join(' / '))\n    }\n    f.today=vec()\n    if(!isHospital(f)){\n      const supply=weights.map((w,g)=>Math.round(c.supply*w*(.8+.4*random(c.seed,'supply',t,f.id,g))))\n      supply.forEach((v,g)=>{add(s,f,g,v);s.stats.sourced[g]+=v})\n      log(s,'Supply',f.id,'Daily release · '+sum(supply)+' units',null,[],{supply})\n    }\n  }\n}\nfunction arrivals(s){\n  const c=s.config,t=s.tick\n  if(t>c.horizon||c.scenario==='Quiet')return\n  const surge=t>=c.surgeStart&&t<c.surgeStart+c.surgeLength\n  for(const {id} of hospitals){\n    const multi=c.scenario==='Happy'?.3:surge&&(c.scenario==='Network disaster'||(c.scenario==='Local disaster'&&id==='H1'))?(c.scenario==='Network disaster'?5:3):1\n    const rnd=k=>random(c.seed,'patient',t,id,k)\n    if(rnd(0)>=c.demand*multi/300)continue\n    let x=rnd(1),g=0\n    while(g<7&&x>=weights[g])x-=weights[g++]\n    request(s,id,g,1+Math.floor(4*rnd(2)),t+c.minDeadline+Math.floor(rnd(3)*(1+c.maxDeadline-c.minDeadline)))\n  }\n}\n// Bot movement integrates one minute of cost per tick and never teleports.\nfunction available(b){return b.state==='Idle'&&!b.leg&&!b.job}\nfunction idle(s,b){\n  b.target=null;b.leg=null;b.job=null;b.version++;b.idleSince=s.tick\n  if(b.cycle>=s.config.threshold){\n    b.state='Resting';b.rests++;b.until=s.tick+s.config.rest\n    log(s,'Rest',b.id,'Rest until minute '+b.until)\n  }else b.state='Idle'\n}\nfunction drive(s,b,dest){\n  const e=graph[b.node][dest].path[0]\n  b.leg={...e,start:s.tick,duration:Math.ceil(e.km*60/s.config.kmh)}\n}\nfunction pickupStart(s,b){b.state='Pickup';b.until=s.tick+2}\nfunction move(s,b){\n  const t=s.tick,j=b.job,l=b.leg\n  if(b.state==='Resting'){\n    b.resting++\n    if(t>=b.until){b.cycle=0;idle(s,b);log(s,'Ready',b.id,'Rest completed')}\n    return\n  }\n  if(available(b)){b.idle++;return}\n  b.busy++\n  if(l){\n    const d=l.km/l.duration\n    b.km+=d;b.cycle+=d*s.config.perKm;b.cost+=d*s.config.perKm\n    if(!j?.cargo)b.empty+=d\n    if(t<l.start+l.duration)return\n    for(const k of ['km','cycle','cost','empty'])b[k]=Math.round(b[k])\n    b.node=l.to;b.leg=null\n    if(!j){idle(s,b);b.idleSince=t-10;b.arrived=t;return}\n    const dest=j.cargo?j.dest:j.supplier\n    if(dest!==b.node)return drive(s,b,dest)\n    if(!j.cargo)return pickupStart(s,b)\n    b.state='Dropoff';b.until=t+2;return\n  }\n  if(t<b.until)return\n  const r=s.requests.find(r=>r.id===j.id)\n  if(b.state==='Pickup'){\n    const f=facility(s,j.supplier)\n    release(f,j.holds,true);f.sent+=j.need\n    j.cargo=j.holds;j.holds=[];j.picked=t;b.state='Delivering'\n    if(!r.closed)r.state='In transit'\n    log(s,'Pickup',b.id,j.id+' · '+j.need+' from '+f.id,r,[f.id,j.dest])\n    if(s.config.mode!=='V0')msg(s,r,b.id,r.dest,'INFORM',{contract_id:j.contract,event:'PICKED_UP'})\n    drive(s,b,j.dest)\n  }else{\n    check(b.state==='Dropoff'&&t===j.eta,'ETA mismatch')\n    const f=facility(s,j.dest),ok=!r.closed&&t<=r.deadline&&j.cargo.every(h=>h.exp>t)\n    for(const h of j.cargo){\n      if(h.exp<=t)s.stats.waste[h.g]+=h.n\n      else if(ok&&!r.refill)s.stats.consumed[h.g]+=h.n\n      else add(s,f,h.g,h.n,h.exp,h.id)\n    }\n    if(!r.closed)finish(s,r,ok)\n    if(s.config.mode==='V2')b.success[j.supplier]=+(.7*b.success[j.supplier]+.3*(ok?1:0)).toFixed(4)\n    if(ok)b.reward=+(b.reward+(r.refill?.3:1)).toFixed(2)\n    if(s.config.mode!=='V0')msg(s,r,b.id,r.dest,'INFORM',{contract_id:j.contract,event:'DELIVERED',on_time:ok})\n    b.completed++;idle(s,b)\n  }\n}\nfunction trip(s,b,sid,r,delay=0){\n  const km=graph[b.node][sid].km+graph[sid][r.dest].km\n  const duration=delay+travel(s,b.node,sid)+4+travel(s,sid,r.dest)\n  const cost=km*s.config.perKm\n  return {bot:b.id,supplier:sid,eta:s.tick+duration,cost,duration,version:b.version}\n}\nconst rank=(a,b)=>a.eta-b.eta||Number(a.supplier.startsWith('H'))-Number(b.supplier.startsWith('H'))||a.cost-b.cost||cmp(a.supplier,b.supplier)||cmp(a.bot,b.bot)\nfunction feasible(r,p){return p.eta<=r.deadline&&r.local.every(h=>h.exp>p.eta)}\nfunction bid(s,b,o,r){\n  if(!available(b)||b.cycle>=s.config.threshold)return\n  const p=trip(s,b,o.supplier,r,1)\n  if(!feasible(r,p)||o.holds.some(h=>h.exp<=p.eta))return\n  const reward=r.refill?({ECONOMY:25,COVER:40}[b.plan]||30):100\n  p.utility=reward-.5*p.cost-.5*p.duration-(b.cycle+p.cost>=s.config.threshold?5:0)\n  if(p.utility<=0)return\n  p.offer=o.id\n  p.id=msg(s,r,b.id,r.dest,'PROPOSE_DELIVERY',{bot_id:b.id,reservation_id:o.id,eta_tick:p.eta,estimated_cost:p.cost,bot_version:b.version},s.tick+1,o.cfp)\n  r.bids.push(p)\n}\nfunction commit(s,r,p){\n  const o=r.offers.find(x=>x.id===p.offer),b=agent(s,p.bot)\n  if(!o||r.closed||r.bot||r.phase!=='award'||r.next!==s.tick||o.expires!==s.tick||!r.bids.includes(p)||!b||!available(b)||b.version!==p.version||b.cycle>=s.config.threshold||p.supplier!==o.supplier||!feasible(r,p))return false\n  const f=facility(s,o.supplier),expected=trip(s,b,f.id,r)\n  if(expected.eta!==p.eta||expected.cost!==p.cost||held(o.holds)!==r.need||o.holds.some(h=>h.exp<=p.eta||!(batch(f,h)?.held>=h.n)))return false\n  const contract='C-'+r.id\n  b.job={contract,id:r.id,g:r.g,need:r.need,supplier:f.id,dest:r.dest,eta:p.eta,deadline:r.deadline,refill:r.refill,holds:o.holds}\n  b.version++;b.state='To pickup'\n  r.state='Assigned';r.eta=p.eta;r.supplier=f.id;r.bot=b.id;r.contract=contract\n  r.route=[b.node,...graph[b.node][f.id].path.map(e=>e.to),...graph[f.id][r.dest].path.map(e=>e.to)]\n  if(b.node===f.id)pickupStart(s,b);else drive(s,b,f.id)\n  if(s.config.mode!=='V0'){\n    for(const receiver of [b.id,f.id])msg(s,r,r.dest,receiver,'ACCEPT',{proposal_id:receiver===b.id?p.id:o.id,contract_id:contract})\n    for(const q of r.bids)if(p!==q)msg(s,r,r.dest,q.bot,'REJECT',{proposal_id:q.id,reason:'OTHER_AWARD'})\n  }\n  clearOffers(s,r,o);r.phase='committed'\n  log(s,'Dispatch',r.dest,r.id+' · '+b.id+' via '+f.id+' · ETA '+r.eta,r,[b.id,f.id],{route:r.route,contract,units:o.holds,proposed_cost:p.cost})\n  return true\n}\n// Supplier policy. A bank solves its own small packing problem over actual FEFO batches.\nfunction floorFor(f,r,counter=false){\n  if(isHospital(f))return f.target.map(n=>counter?Math.ceil(n/2):n)\n  if(!r.refill)return vec()\n  const fraction={BALANCED:.25,RELEASE:0,BUFFER:.5}[f.plan]\n  return f.est.map(n=>Math.floor(fraction*n))\n}\nfunction takeOffer(s,f,r,eta,counter=false){\n  return reserve(s,f,r.g,r.need,eta,false,floorFor(f,r,counter))\n}\nfunction packing(s,f,list){\n  const valid=list.filter(x=>x.eta<=x.r.deadline).sort((a,b)=>a.r.deadline-b.r.deadline||a.r.need-b.r.need||cmp(a.r.id,b.r.id))\n  if(valid.length>12)return valid\n  let best=[],score=[0,0,0,'']\n  function search(i,chosen,d,e){\n    if(chosen.length+valid.length-i<best.length)return\n    if(i===valid.length){\n      const key=[-chosen.length,d,e,chosen.map(x=>x.r.id).sort().join(',')]\n      const first=key.findIndex((k,j)=>k!==score[j])\n      if(first!==-1&&key[first]<score[first]){best=chosen.slice();score=key}\n      return\n    }\n    const x=valid[i],a=takeOffer(s,f,x.r,x.eta)\n    if(a.length){chosen.push(x);search(i+1,chosen,d+x.r.deadline,e+x.eta);chosen.pop();release(f,a)}\n    search(i+1,chosen,d,e)\n  }\n  search(0,[],0,0)\n  return best\n}\nfunction suppliers(s,rs){\n  if(!rs.length)return\n  const t=s.tick\n  for(const r of rs){r.round++;r.phase='bid';r.next=t+1}\n  for(const f of s.facilities){\n    const asks=[]\n    for(const r of rs){\n      if(f.id===r.dest||r.refill&&isHospital(f))continue\n      const call=msg(s,r,r.dest,f.id,'SUPPLY_CFP')\n      if(!isHospital(f)&&r.round===1&&!r.refill){\n        // Share pressure by catchment. Demand near this bank weighs more than distant calls.\n        const weight=1/graph[f.id][r.dest].km\n        f.today[r.g]+=r.need*weight/sum(banks.map(b=>1/graph[b.id][r.dest].km))\n      }\n      const eta=Math.min(...s.bots.filter(available).map(b=>trip(s,b,f.id,r,2).eta))\n      if(!feasible(r,{eta})){msg(s,r,f.id,r.dest,'REFUSE',{reason:'NO_ROUTE'},t+1,call);continue}\n      asks.push({r,eta,call})\n    }\n    const selected=isHospital(f)?asks:[...packing(s,f,asks.filter(x=>!x.r.refill)),...asks.filter(x=>x.r.refill)]\n    for(const x of asks)if(!selected.includes(x))msg(s,x.r,f.id,x.r.dest,'REFUSE',{reason:'CAPACITY'},t+1,x.call)\n    for(const {r,eta,call} of selected){\n      let holds=takeOffer(s,f,r,eta),counter=false\n      if(!holds.length&&s.config.mode==='V2'&&isHospital(f)&&!r.refill&&f.plan!=='PROTECT'&&!r.counters?.includes(f.id)&&\n          !s.requests.some(q=>active(q)&&!q.refill&&q.dest===f.id&&q.g===r.g)){\n        (r.counters??=[]).push(f.id)\n        holds=takeOffer(s,f,r,eta,true);counter=true\n      }\n      if(!holds.length){msg(s,r,f.id,r.dest,'REFUSE',{reason:'PROTECTED_OR_EMPTY'},t+1,call);continue}\n      const id=r.id+'-'+r.round+'-'+f.id\n      const proposal=msg(s,r,f.id,r.dest,counter?'COUNTER':'PROPOSE_SUPPLY',{reservation_id:id,supplier_id:f.id,batches:holds},t+2,call)\n      r.offers.push({id,supplier:f.id,holds,expires:t+2,proposal})\n    }\n  }\n}\nfunction bids(s,r){\n  for(const o of r.offers){\n    o.cfp=msg(s,r,r.dest,'BOTS','DELIVERY_CFP',{pickup_node:o.supplier,dropoff_node:r.dest,reservation_id:o.id},s.tick+1,o.proposal)\n    const key=r.id+'-'+o.supplier\n    if(!s.observed[key]){\n      s.observed[key]=r.deadline\n      if(s.config.mode==='V2')for(const b of s.bots)b.seen[o.supplier]++\n    }\n    for(const b of s.bots)bid(s,b,o,r)\n  }\n  r.phase='award';r.next=s.tick+1\n}\nfunction award(s,r){\n  for(const p of r.bids.sort(rank))if(commit(s,r,p))return\n  for(const p of r.bids)msg(s,r,r.dest,p.bot,'REJECT',{proposal_id:p.id,reason:'STALE_OR_BUSY'})\n  clearOffers(s,r)\n}\nfunction traditional(s,r){\n  const pairs=[]\n  for(const f of s.facilities)if(f.id!==r.dest&&!(r.refill&&isHospital(f)))\n    for(const b of s.bots)if(available(b))pairs.push(trip(s,b,f.id,r))\n  for(const p of pairs.sort(rank)){\n    if(!feasible(r,p))continue\n    const f=facility(s,p.supplier),a=takeOffer(s,f,r,p.eta)\n    if(!a.length)continue\n    p.offer='V0-'+r.id;r.offers=[{id:p.offer,supplier:f.id,holds:a,expires:s.tick}]\n    r.bids=[p];r.phase='award';r.next=s.tick\n    check(commit(s,r,p),'baseline commit')\n    break\n  }\n}\nfunction protocol(s,rs){\n  const due=rs.filter(r=>!r.bot&&active(r)&&r.next<=s.tick&&r.deadline>s.tick).sort(order)\n  if(!due.length)return\n  if(s.config.mode==='V0'){for(const r of due)traditional(s,r);return}\n  for(const r of due)if(r.phase==='award')award(s,r)\n  for(const r of due)if(r.phase==='bid')bids(s,r)\n  suppliers(s,due.filter(r=>r.phase==='open'&&r.next<=s.tick))\n}\nfunction nearby(s,b,n){\n  return s.bots.filter(x=>x.id!==b.id&&((available(x)&&x.node===n)||x.target===n)).length\n}\nfunction stage(s,b){\n  if(b.lastReview===null||!available(b)||s.tick-b.idleSince<10||!s.config.adaptive||s.config.mode!=='V2')return\n  const factor={BALANCED:.5,ECONOMY:.7,COVER:.4}[b.plan]\n  const score=n=>b.q[n]+b.success[n]-factor*graph[b.node][n].km-2*nearby(s,b,n)\n  const best=ids.filter(n=>graph[b.node][n].km<=10).sort((a,z)=>score(z)-score(a)||cmp(a,z))[0]\n  const gain=score(best)-score(b.node)\n  if(gain<1)return\n  b.state='Repositioning';b.target=best;b.version++;s.stats.moves++\n  drive(s,b,best)\n  log(s,'Reposition',b.id,b.node+' → '+best+' · score gain '+gain.toFixed(2),null,[best])\n}\n// Banks proactively publish only what they can spare, keeping batch details private.\nfunction announce(s,f){\n  const floor=floorFor(f,{refill:true})\n  const spare=vec().map((_,g)=>Math.max(0,stock(f,g)-floor[g]))\n  const old=s.bulletins[f.id]\n  if(old&&old.spare.every((v,g)=>v===spare[g])&&s.tick-old.tick<60)return\n  s.bulletins[f.id]={spare,tick:s.tick}\n  if(s.config.mode!=='V0'){\n    const id='M'+(++s.stats.messages)\n    log(s,'Bulletin',f.id,'Restock capacity · '+sum(spare)+' spare units',null,[],{\n      schema_version:'1.0',sender:f.id,receiver:'HOSPITALS',message_id:id,conversation_id:'S-'+f.id+'-'+s.tick,\n      performative:'INFORM',reply_to:null,expires_tick:s.tick+60,payload:{spare}})\n  }\n}\nfunction restock(s,f,open){\n  const interval={BALANCED:15,PROTECT:10,SHARE:20}[f.plan]\n  if(s.tick%interval||s.tick-f.lastPatient<10||open.some(r=>!r.refill&&r.dest===f.id))return\n  const gaps=[]\n  for(let g=0;g<8;g++){\n    if(open.some(r=>r.refill&&r.g===g&&r.dest===f.id))continue\n    const incoming=sum(s.bots.filter(b=>b.job?.dest===f.id&&b.job.g===g&&b.job.refill).map(b=>b.job.need))\n    const deficit=f.target[g]-stock(f,g)-incoming\n    if(deficit<=0)continue\n    const spare=Object.values(s.bulletins).map(x=>x.spare[g])\n    if(Math.max(...spare)<deficit)continue\n    gaps.push({g,deficit,score:f.plan==='SHARE'?deficit/Math.max(1,f.target[g]):deficit})\n  }\n  const first=gaps.sort((a,b)=>b.score-a.score||a.g-b.g)[0]\n  if(first)request(s,f.id,first.g,first.deficit,s.tick+180,true)\n}\nfunction metrics(s,full=false){\n  const m=s.stats,open=s.requests.filter(r=>active(r)&&!r.refill)\n  const total=k=>sum(s.bots.map(b=>b[k]))\n  const cost=total('cost')\n  const result={unmet:m.lost+sum(open.map(r=>r.need)),deaths:m.deaths,time:mean(m.deliveryTimes),cost:+cost.toFixed(4)}\n  if(!full)return result\n  const l=m.latency.slice().sort((a,b)=>a-b)\n  return {...result,generated:m.generated,fulfilled:m.fulfilled,pending:open.length,deliveries:m.deliveries,\n    restocks:m.refills,moves:m.moves,rests:total('rests'),stockouts:m.stockouts,waste:sum(m.waste),messages:m.messages,\n    empty_km:+total('empty').toFixed(4),idle:total('idle'),active:total('busy'),rest:total('resting'),\n    fairness:cost?cost*cost/(s.bots.length*sum(s.bots.map(b=>b.cost**2))):null,mean:mean(l),p95:l[Math.ceil(l.length*.95)-1]??null}\n}\nfunction validate(s){\n  const accounted=vec(),heldById={},jobs=new Set()\n  const remember=hs=>{for(const h of hs)heldById[h.id]=(heldById[h.id]||0)+h.n}\n  for(const b of s.bots)if(b.job){\n    const j=b.job\n    check(!jobs.has(j.id)&&b.state!=='Resting'&&j.eta>=s.tick&&held(j.cargo||j.holds)===j.need,'conflicting job')\n    jobs.add(j.id);remember(j.holds)\n    for(const h of j.cargo||[])accounted[h.g]+=h.n\n  }\n  let pending=0\n  for(const r of s.requests.filter(active)){\n    if(!r.refill)pending++\n    check(r.need+held(r.local)===r.units&&(!r.bot||jobs.has(r.id)),'request mismatch')\n    remember(r.local)\n    for(const o of r.offers)remember(o.holds)\n  }\n  for(const f of s.facilities)for(const b of f.batches){\n    check(b.held>=0&&b.qty>=b.held&&b.held===(heldById[b.id]||0)&&b.exp>s.tick,'invalid stock '+b.id)\n    accounted[b.g]+=b.qty;delete heldById[b.id]\n  }\n  const m=s.stats\n  check(!Object.keys(heldById).length&&accounted.every((n,g)=>n+m.waste[g]+m.consumed[g]===m.sourced[g]),'unit conservation')\n  check(pending+m.fulfilled+m.deaths===m.generated,'patient accounting')\n  return true\n}\nfunction tick(s){\n  s.tick++\n  dawn(s)\n  for(const b of s.bots)move(s,b)\n  arrivals(s)\n  const open=s.requests.filter(active).sort(order)\n  for(const r of open)if(!r.refill)local(s,r)\n  protocol(s,open.filter(r=>!r.refill))\n  if(s.config.mode==='V2'&&s.tick%60===0){\n    for(const b of s.bots){\n      for(const id of ids){b.q[id]=+(.7*b.q[id]+.3*b.seen[id]).toFixed(5);b.seen[id]=0}\n      b.lastLearning=s.tick\n    }\n    for(const f of s.facilities)f.heat=mean(s.bots.map(b=>b.q[f.id]))\n    log(s,'Learning',null,'Bots updated pickup estimates from unique calls')\n    for(const k of Object.keys(s.observed))if(s.observed[k]<=s.tick)delete s.observed[k]\n  }\n  const scarce=open.some(r=>active(r)&&!r.refill&&!r.bot)\n  if(s.config.restock&&(s.tick===1||s.tick%5===0))for(const f of s.facilities)if(!isHospital(f))announce(s,f)\n  if(s.config.restock&&s.tick<s.config.horizon&&!scarce)\n    for(const f of s.facilities.filter(isHospital))restock(s,f,open.filter(active))\n  const refills=s.requests.filter(r=>r.refill&&active(r))\n  if(scarce)for(const r of refills){if(!r.bot&&r.phase!=='open')clearOffers(s,r)}\n  else protocol(s,refills)\n  if(s.tick<s.config.horizon){\n    const bidders=new Set(s.requests.flatMap(r=>r.bids.map(p=>p.bot)))\n    for(const b of s.bots)if(!bidders.has(b.id)&&!(b.arrived===s.tick&&s.requests.some(r=>r.phase==='bid')))stage(s,b)\n  }\n  for(const r of s.requests)if(active(r)&&r.deadline<=s.tick){clearOffers(s,r);finish(s,r,false)}\n  if(s.tick>=s.config.horizon&&!s.requests.some(active)&&!s.bots.some(b=>b.job||b.leg)){\n    s.done=true;s.playing=false;log(s,'System',null,'Horizon reached and orders resolved')\n  }\n  if(s.requests.length>65)s.requests=s.requests.filter((r,i)=>active(r)||i>=s.requests.length-60||s.bots.some(b=>b.job?.id===r.id))\n  validate(s)\n  s.history.push(metrics(s));if(s.history.length>45)s.history.shift()\n}\nfunction advance(s,count,proposal=null,model=false){\n  check(Number.isInteger(count)&&count>=1&&count<=60,'invalid batch size')\n  for(let i=0;i<count&&!s.done;i++){\n    const obs=review(s)\n    if(obs&&model&&i>0)break\n    if(obs)decide(s,obs,model?proposal:heuristic(obs))\n    else if(i===0&&proposal)throw Error('unexpected policy')\n    tick(s)\n  }\n  s.version++\n  return s\n}\nfunction snapshot(s){\n  const {run_id,tick,version,config,playing,speed,history,bots,events,done}=s\n  return {schema:'lifeflow.v1',synthetic:true,run_id,tick,version,config,playing,speed,history,bots,events,done,\n    nodes:sites,edges,metrics:metrics(s,true),requests:s.requests.slice().reverse().map(r=>({...r,remaining_time:r.deadline-tick})),\n    facilities:s.facilities.map(({batches,...f})=>{\n      const stock=vec(),reserved=vec()\n      for(const b of batches){stock[b.g]+=b.qty;reserved[b.g]+=b.held}\n      return {...f,stock,reserved}\n    })}\n}\nfunction run(input){\n  const {world,command:c}=input\n  let s=world\n  if(c.action==='reset')s=create(c.config,c.id)\n  else if(c.action==='advance')advance(s,c.count,input.proposal,input.model)\n  else if(c.action==='observe')return review(s)\n  else if(c.action==='snapshot')return snapshot(s)\n  else {\n    if(c.action==='inject'){\n      const {dest,g,units,minutes}=c\n      check(!s.done&&s.tick<s.config.horizon&&Number.isInteger(minutes)&&minutes>=1&&minutes<=240&&units<=8,'invalid test event')\n      request(s,dest,g,units,s.tick+minutes,false)\n    }else if(c.action==='settings'){\n      const cfg={...s.config}\n      for(const k of Object.keys(c.config)){check(['demand','supply'].includes(k),'not a live control');cfg[k]=c.config[k]}\n      create(cfg);s.config=cfg;log(s,'Settings',null,'Base demand '+cfg.demand+'/h · supply '+cfg.supply+'/day')\n    }else if(c.action==='speed'){check([1,2,5,10,30].includes(c.speed),'invalid speed');s.speed=c.speed}\n    else if(c.action==='start'||c.action==='pause')s.playing=c.action==='start'&&!s.done\n    else throw Error('unknown command')\n    s.version++\n  }\n  const events=s.outbox;s.outbox=[]\n  return {world:s,events,view:snapshot(s)}\n}\n\nconst data=JSON.parse(JSON.stringify($('Advance network').first().json.body));\nconst reply=$input.first().json;\nreturn [{json:run({world:data.world,command:data.command,model:true,proposal:reply.role==='execute'?null:reply})}];"
+      }
+    },
+    {
+      "id": "2eed697c-665d-aac5-e9bb-2b3a4b785315",
+      "name": "How to run",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -80
+      ],
+      "parameters": {
+        "width": 630,
+        "height": 175,
+        "content": "## LifeNet · Linked agents\nSelect your 3 imported sub-workflows in the matching nodes. Set Ollama credentials in each child.\n\nPublish children first, then this dispatcher. Start the dashboard service in n8n mode.\nV2 reviews are staggered. Every simulated minute still runs all event policies."
+      }
+    }
+  ],
+  "connections": {
+    "Advance network": {
+      "main": [
+        [
+          {
+            "node": "Build private observation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build private observation": {
+      "main": [
+        [
+          {
+            "node": "Route by role",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by role": {
+      "main": [
+        [
+          {
+            "node": "Hospital Agent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Blood Bank Agent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delivery Bot Agent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retain standing policies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hospital Agent": {
+      "main": [
+        [
+          {
+            "node": "Validate and advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Blood Bank Agent": {
+      "main": [
+        [
+          {
+            "node": "Validate and advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivery Bot Agent": {
+      "main": [
+        [
+          {
+            "node": "Validate and advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retain standing policies": {
+      "main": [
+        [
+          {
+            "node": "Validate and advance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": []
+}

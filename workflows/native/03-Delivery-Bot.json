@@ -1,0 +1,132 @@
+{
+  "id": "LifeNetRole00003",
+  "name": "LifeNet · Delivery Bot Agent",
+  "active": false,
+  "nodes": [
+    {
+      "id": "e0ce9c05-a011-063d-d314-d92c3e0e255c",
+      "name": "Private observation",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "bd9373e4-a9ee-1591-ba5e-fbfa14a4d90c",
+      "name": "Delivery Bot policy",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You control one autonomous Delivery Bot in a fictional logistics simulation. Balance private reward, empty distance and rest cost. Use local pickup estimates and nearby coverage to choose your bid and idle staging policy. Never abandon a contract. Choose one exact key from choices. Return only JSON with fields choice and reason. Use one short sentence based on your observation. No markdown or extra fields.",
+          "maxIterations": 3
+        }
+      }
+    },
+    {
+      "id": "766d33d4-6ab4-ba00-e96c-a67e51b5a4a4",
+      "name": "Ollama Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        230,
+        230
+      ],
+      "parameters": {
+        "model": "qwen3:4b-instruct",
+        "options": {
+          "temperature": 0
+        }
+      }
+    },
+    {
+      "id": "23fac357-3780-9d1a-25f1-4fde409ed0d1",
+      "name": "Calculator",
+      "type": "@n8n/n8n-nodes-langchain.toolCalculator",
+      "typeVersion": 1,
+      "position": [
+        450,
+        230
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "a61499ee-7a3b-b7f4-f41e-3131072d8ce4",
+      "name": "Verify choice and bind identity",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const o=$('Private observation').first().json;\nconst raw=$json.message?.content ?? $json.output;\nconst a=typeof raw==='string'?JSON.parse(raw.trim().replace(/^```(?:json)?|```$/gi,'')):raw;\nif(o.role!==\"bot\" || typeof a?.choice!=='string' || !Object.hasOwn(o.choices,a.choice) || typeof a.reason!=='string'|| !a.reason.trim())throw Error('Rejected invalid decision from '+o.agent_id);\nreturn [{json:{agent_id:o.agent_id,tick:o.tick,choice:a.choice,reason:a.reason.trim().slice(0,200)}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Delivery Bot policy",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculator": {
+      "ai_tool": [
+        [
+          {
+            "node": "Delivery Bot policy",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Private observation": {
+      "main": [
+        [
+          {
+            "node": "Delivery Bot policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivery Bot policy": {
+      "main": [
+        [
+          {
+            "node": "Verify choice and bind identity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": []
+}
